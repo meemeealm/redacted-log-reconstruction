@@ -1,0 +1,27 @@
+metric,kind,value,n,definition
+edge_accuracy,recovered_text,0.36399380436077683,8393,share of children linked to their true parent
+token_based_share,recovered_text,0.467770761348743,8393,share of edges resting on a shared token
+token_edge_precision,recovered_text,0.7781456953642384,3926,precision of token-based edges
+order_only_edge_precision,recovered_text,0.0,4467,precision of order-only guesses
+edge_accuracy,response,0.3352049410443571,3562,share of children linked to their true parent
+token_based_share,response,0.46855699045480065,3562,share of edges resting on a shared token
+token_edge_precision,response,0.7153984421809467,1669,precision of token-based edges
+order_only_edge_precision,response,0.0,1893,precision of order-only guesses
+edge_accuracy,all,0.3554161438728565,11955,share of children linked to their true parent
+token_based_share,all,0.46800501882057716,11955,share of edges resting on a shared token
+token_edge_precision,all,0.7594280607685433,5595,precision of token-based edges
+order_only_edge_precision,all,0.0,6360,precision of order-only guesses
+n_children,all,11955.0,11955,test children (all children of test families)
+n_true_families,all,5249.0,5249,true parents with at least one test child
+n_predicted_parents,all,2824.0,11955,distinct payloads receiving at least one predicted child
+family_exact_recovery_rate,all,0.27967231853686414,5249,families whose children are all linked to the true parent and no other child is linked to it
+family_exact_recovery_rate_multichild,all,0.11911911911911911,1998,"same, among families with at least 2 test children"
+sibling_pair_coassignment_rate,all,0.7425349700256922,35030,sibling pairs whose two children are linked to the same payload (right or wrong)
+sibling_pair_correct_rate,all,0.17790465315443904,35030,sibling pairs whose two children are both linked to the true parent
+confident_share,all,0.3930572982015893,11955,"share of children with a confident edge (confidence >= tau, tau chosen on held-out training children)"
+confident_precision,all,0.8921047031283251,4699,precision of confident edges
+max_predicted_fan_out,all,4108.0,2824,largest number of children linked to one payload
+fan_out_cap,all,35.0,0,fan-out cap used (percentile of training-family fan-out)
+n_children_moved_by_cap,all,326.0,11955,children moved to a lower-ranked candidate because their first choice was full
+tau_recovered_text,all,0.1204359158873558,0,confidence threshold for confident edges
+tau_response,all,0.12074334174394608,0,confidence threshold for confident edges

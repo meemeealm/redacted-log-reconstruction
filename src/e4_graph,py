@@ -1,0 +1,438 @@
+#!/usr/bin/env python
+"""E4: reconstruct the parent-child network from redacted traces and compare it with the true one.
+
+Every test child (all children of the held-out test families) is linked to exactly one payload:
+  unique_token_top                  the child shares a usable token with some payload and one payload has
+                                    the strictly highest summed IDF -> link to it
+  tied_token_top_resolved_by_order  several payloads tie for the highest score -> the one nearest (by ID)
+                                    to the isotonic ID-order prediction
+  order_only                        no payload shares a usable token -> the payload nearest the
+                                    ID-order prediction (a guess)
+Ties are broken deterministically, so top-1 here can differ slightly from the expectation-based
+method C in e2_recovery.py.
+
+Outputs: edge-level precision by edge type, precision/recall at four levels (edge, parent node, exact
+family, sibling pair; e4_precision_levels.csv), an edge list
+(IDs and kinds only), and a figure of randomly sampled families: true graph vs reconstructed graph.
+
+Evaluation is family-disjoint (ID-order model fit on training families only). Labels in outputs are
+row IDs and kinds only; no text exists in memory.
+"""
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+import time
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import networkx as nx
+import numpy as np
+import pandas as pd
+from matplotlib.lines import Line2D
+
+from common import (CHILD_KINDS, DEFAULT_HUB_THRESHOLD, KIND_NAMES, add_common_args, build_postings,
+                    idf_weights, load_data, make_split, print_resources, release, seed_everything,
+                    token_ok_mask)
+from e2_recovery import fit_isotonic, make_pool, score_tokens, wilson
+from improved_linker import EDGE_TYPES_V2, run_improved
+
+EDGE_TYPES = {0: "unique_token_top", 1: "tied_token_top_resolved_by_order", 2: "order_only"}
+PALETTE = plt.get_cmap("tab20").colors
+
+
+# --------------------------------------------------------------------------- prediction
+def predict_parents(rows: pd.DataFrame, X, children: np.ndarray, iso, pool, post, idf: np.ndarray,
+                    token_ok: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """One predicted parent row per child, plus the edge type (see module docstring)."""
+    id_num = rows["id_num"].to_numpy().astype(np.float64)
+    n = len(children)
+    guess = iso.predict(id_num[children]) if n else np.zeros(0)
+    pred = np.full(n, -1, np.int64)
+    etype = np.zeros(n, np.int8)
+    indptr, indices = X.indptr, X.indices
+    p_indptr, p_indices = post
+    last = pool.rows.size - 1
+    for i in range(n):
+        c = children[i]
+        toks = indices[indptr[c]:indptr[c + 1]]
+        toks = toks[token_ok[toks]]
+        cand, sc = score_tokens(toks, idf, p_indptr, p_indices)
+        if cand.size:
+            tied = cand[sc == sc.max()]
+            if tied.size == 1:
+                pred[i], etype[i] = tied[0], 0
+            else:
+                pred[i], etype[i] = tied[np.argmin(np.abs(id_num[tied] - guess[i]))], 1
+        else:
+            pos = int(np.searchsorted(pool.ids, guess[i]))
+            lo, hi = max(pos - 1, 0), min(pos, last)
+            j = lo if abs(pool.ids[lo] - guess[i]) <= abs(pool.ids[hi] - guess[i]) else hi
+            pred[i], etype[i] = pool.rows[j], 2
+    return pred, etype
+
+
+# --------------------------------------------------------------------------- metrics
+def edge_type_table(edges: pd.DataFrame, names: dict | None = None,
+                    token_label: str = "token_based (unique + tied)") -> pd.DataFrame:
+    names = names or EDGE_TYPES
+    recs = []
+    groups = [(KIND_NAMES[k], edges["child_kind"] == KIND_NAMES[k]) for k in CHILD_KINDS]
+    groups.append(("all", pd.Series(True, index=edges.index)))
+    for kn, m in groups:
+        sub = edges[m]
+        n = len(sub)
+        if n == 0:
+            continue
+        specs = [(names[t], sub["edge_type"] == t) for t in names] + \
+                [(token_label, sub["edge_type"] < 2), ("all_edges", sub["edge_type"] >= 0)]
+        if "confident" in sub.columns:
+            specs.append(("confident (confidence >= tau)", sub["confident"].astype(bool)))
+        for label, mask in specs:
+            s = sub[mask]
+            nc = int(s["correct"].sum())
+            lo, hi = wilson(nc, len(s))
+            recs.append({"kind": kn, "edge_type": label, "n_edges": len(s), "share_of_edges": len(s) / n,
+                         "n_correct": nc, "precision": nc / len(s) if len(s) else np.nan,
+                         "precision_lo": lo, "precision_hi": hi})
+    return pd.DataFrame(recs)
+
+
+def graph_metrics(edges: pd.DataFrame) -> pd.DataFrame:
+    recs = []
+
+    def add(metric: str, kind: str, value, n: int, text: str) -> None:
+        recs.append({"metric": metric, "kind": kind, "value": value, "n": int(n), "definition": text})
+
+    groups = [(KIND_NAMES[k], edges["child_kind"] == KIND_NAMES[k]) for k in CHILD_KINDS]
+    groups.append(("all", pd.Series(True, index=edges.index)))
+    for kn, m in groups:
+        s = edges[m]
+        if len(s) == 0:
+            continue
+        tok = s["edge_type"] < 2
+        add("edge_accuracy", kn, float(s["correct"].mean()), len(s), "share of children linked to their true parent")
+        add("token_based_share", kn, float(tok.mean()), len(s), "share of edges resting on a shared token")
+        add("token_edge_precision", kn, float(s.loc[tok, "correct"].mean()) if tok.any() else np.nan,
+            int(tok.sum()), "precision of token-based edges")
+        add("order_only_edge_precision", kn, float(s.loc[~tok, "correct"].mean()) if (~tok).any() else np.nan,
+            int((~tok).sum()), "precision of order-only guesses")
+
+    fam = edges.groupby("true_parent_row").agg(n=("child_row", "size"), n_correct=("correct", "sum"))
+    fam["n"] = fam["n"].astype(np.int64)
+    fam["n_correct"] = fam["n_correct"].astype(np.int64)
+    assigned = edges.groupby("pred_parent_row").size()
+    fam["assigned"] = assigned.reindex(fam.index).fillna(0).astype(np.int64)
+    fam["exact"] = (fam["n_correct"] == fam["n"]) & (fam["assigned"] == fam["n"])
+    multi = fam[fam["n"] >= 2]
+    add("n_children", "all", len(edges), len(edges), "test children (all children of test families)")
+    add("n_true_families", "all", len(fam), len(fam), "true parents with at least one test child")
+    add("n_predicted_parents", "all", int(edges["pred_parent_row"].nunique()), len(edges),
+        "distinct payloads receiving at least one predicted child")
+    add("family_exact_recovery_rate", "all", float(fam["exact"].mean()), len(fam),
+        "families whose children are all linked to the true parent and no other child is linked to it")
+    add("family_exact_recovery_rate_multichild", "all", float(multi["exact"].mean()) if len(multi) else np.nan,
+        len(multi), "same, among families with at least 2 test children")
+    total_pairs = int((fam["n"] * (fam["n"] - 1) // 2).sum())
+    co = edges.groupby(["true_parent_row", "pred_parent_row"]).size()
+    co_pairs = int((co * (co - 1) // 2).sum())
+    cor_pairs = int((fam["n_correct"] * (fam["n_correct"] - 1) // 2).sum())
+    add("sibling_pair_coassignment_rate", "all", co_pairs / total_pairs if total_pairs else np.nan, total_pairs,
+        "sibling pairs whose two children are linked to the same payload (right or wrong)")
+    add("sibling_pair_correct_rate", "all", cor_pairs / total_pairs if total_pairs else np.nan, total_pairs,
+        "sibling pairs whose two children are both linked to the true parent")
+    return pd.DataFrame(recs)
+
+
+def precision_levels(all_edges: pd.DataFrame) -> pd.DataFrame:
+    """Precision and recall of the reconstructed graph at four levels, for all edges and for the
+    token-based edges only (the high-confidence subgraph). Recall always uses all test children.
+
+    edge          child -> parent link:  precision = links to the true parent / links made
+    parent_node   a predicted parent payload counts as right if >= 1 of its assigned children truly
+                  belongs to it:  precision = such payloads / predicted parent payloads,
+                  recall = true parents with >= 1 correctly linked child / true parents
+    family_exact  a predicted group is exact if its children are exactly the true children of that payload:
+                  precision = exact groups / predicted groups, recall = exact groups / true families
+    sibling_pair  pairs of children placed in the same predicted group:  precision = such pairs that are true
+                  siblings / predicted same-group pairs, recall = true sibling pairs placed together / true pairs
+    """
+    true_n = all_edges.groupby("true_parent_row").size()
+    n_children = len(all_edges)
+    recs = []
+
+    def add(edge_set, level, prec, n_pred, rec, n_true, text):
+        recs.append({"edge_set": edge_set, "level": level, "precision": prec, "n_predicted": int(n_pred),
+                     "recall": rec, "n_true": int(n_true), "definition": text})
+
+    sets = [("all_edges", all_edges), ("token_based_only", all_edges[all_edges["edge_type"] < 2])]
+    if "confident" in all_edges.columns:
+        sets.append(("confident_only", all_edges[all_edges["confident"].astype(bool)]))
+    for set_name, e in sets:
+        if len(e) == 0:
+            continue
+        grp = e.groupby("pred_parent_row").agg(assigned=("child_row", "size"), correct=("correct", "sum"))
+        grp["assigned"] = grp["assigned"].astype(np.int64)
+        grp["correct"] = grp["correct"].astype(np.int64)
+        grp["true_n"] = true_n.reindex(grp.index).fillna(0).astype(np.int64)
+        n_ok = int(e["correct"].sum())
+        add(set_name, "edge (child -> parent)", n_ok / len(e), len(e), n_ok / n_children, n_children,
+            "links to the true parent / links made; recall over all test children")
+        hit = int((grp["correct"] > 0).sum())
+        add(set_name, "parent_node", hit / len(grp), len(grp), hit / len(true_n), len(true_n),
+            "predicted parent payloads with >= 1 truly assigned child / predicted payloads; recall over true parents")
+        n_ex = int(((grp["assigned"] == grp["true_n"]) & (grp["correct"] == grp["true_n"])).sum())
+        add(set_name, "family_exact", n_ex / len(grp), len(grp), n_ex / len(true_n), len(true_n),
+            "predicted groups equal to the true family / predicted groups; recall over true families")
+        pred_pairs = int((grp["assigned"] * (grp["assigned"] - 1) // 2).sum())
+        cells = e.groupby(["true_parent_row", "pred_parent_row"]).size()
+        tp_pairs = int((cells * (cells - 1) // 2).sum())
+        true_pairs = int((true_n * (true_n - 1) // 2).sum())
+        add(set_name, "sibling_pair", tp_pairs / pred_pairs if pred_pairs else np.nan, pred_pairs,
+            tp_pairs / true_pairs if true_pairs else np.nan, true_pairs,
+            "same-group pairs that are true siblings / same-group pairs; recall over true sibling pairs")
+    return pd.DataFrame(recs)
+
+
+# --------------------------------------------------------------------------- figure
+def build_graphs(sub: pd.DataFrame):
+    """Union graph of true and predicted edges for the sampled children."""
+    G = nx.Graph()
+    for r in sub.itertuples(index=False):
+        G.add_edge(int(r.child_row), int(r.true_parent_row))
+        G.add_edge(int(r.child_row), int(r.pred_parent_row))
+    return G
+
+
+def component_layout(G: nx.Graph, seed: int) -> dict:
+    """Spring layout per connected component, components tiled on a grid (keeps families apart)."""
+    comps = sorted(nx.connected_components(G), key=lambda c: -len(c))
+    ncols = max(1, math.ceil(math.sqrt(len(comps))))
+    pos = {}
+    for idx, comp in enumerate(comps):
+        sub = G.subgraph(comp)
+        if len(comp) == 1:
+            p = {next(iter(comp)): np.zeros(2)}
+        else:
+            p = nx.spring_layout(sub, seed=seed, iterations=100)
+        arr = np.array(list(p.values()))
+        span = max(float(np.abs(arr).max()), 1e-9)
+        ox, oy = idx % ncols, -(idx // ncols)
+        for node, xy in p.items():
+            pos[node] = np.asarray(xy) / span * 0.42 + np.array([ox, oy])
+    return pos
+
+
+def draw_nodes(ax, G, pos, kind_arr, color_of, hollow):
+    for shape, kcode in (("s", 0), ("o", 1), ("^", 2)):
+        nodes = [r for r in G.nodes if kind_arr[r] == kcode]
+        size = 90 if kcode == 0 else 55
+        solid = [r for r in nodes if r not in hollow]
+        hol = [r for r in nodes if r in hollow]
+        if solid:
+            nx.draw_networkx_nodes(G, pos, nodelist=solid, node_color=[color_of[r] for r in solid],
+                                   node_shape=shape, node_size=size, edgecolors="black", linewidths=0.4, ax=ax)
+        if hol:
+            nx.draw_networkx_nodes(G, pos, nodelist=hol, node_color="white", node_shape=shape,
+                                   node_size=size, edgecolors="gray", linewidths=1.0, ax=ax)
+
+
+def plot_graph(edges: pd.DataFrame, rows: pd.DataFrame, n_families: int, max_nodes: int,
+               seed: int, out) -> int:
+    rng = np.random.default_rng(seed)
+    kind_arr = rows["kind"].to_numpy()
+    id_str = rows["id_str"].to_numpy()
+    cnt = edges.groupby("true_parent_row").size()
+    elig = cnt[(cnt >= 2) & (cnt <= 5)].index.to_numpy()
+    if elig.size == 0:
+        elig = cnt.index.to_numpy()
+    pick = list(rng.choice(elig, size=min(n_families, elig.size), replace=False))
+    while True:
+        sub = edges[edges["true_parent_row"].isin(pick)]
+        G = build_graphs(sub)
+        if G.number_of_nodes() <= max_nodes or len(pick) <= 1:
+            break
+        pick.pop()
+    pos = component_layout(G, seed)
+
+    fam_color = {int(p): PALETTE[i % len(PALETTE)] for i, p in enumerate(pick)}
+    color_of = {}
+    hollow = set()
+    for r in sub.itertuples(index=False):
+        col = fam_color[int(r.true_parent_row)]
+        color_of[int(r.child_row)] = col
+        color_of[int(r.true_parent_row)] = col
+    for node in G.nodes:
+        if node not in color_of:
+            color_of[node] = "white"
+            hollow.add(node)
+
+    true_edges = [(int(r.child_row), int(r.true_parent_row)) for r in sub.itertuples(index=False)]
+    groups = {("ok", False): [], ("bad", False): [], ("ok", True): [], ("bad", True): []}
+    for r in sub.itertuples(index=False):
+        groups[("ok" if r.correct else "bad", r.edge_type == 2)].append((int(r.child_row), int(r.pred_parent_row)))
+
+    fig, axes = plt.subplots(1, 2, figsize=(16, 8))
+    for ax in axes:
+        ax.set_axis_off()
+    G_true = nx.Graph()
+    G_true.add_edges_from(true_edges)                      # true panel: only true-family nodes
+    titles = (f"True graph: {len(sub)} children in {len(pick)} randomly sampled families",
+              f"Reconstructed graph: {int(sub['correct'].sum())} of {len(sub)} edges correct")
+    for ax, title, GG in zip(axes, titles, (G_true, G)):
+        draw_nodes(ax, GG, pos, kind_arr, color_of, hollow)
+        payloads = [r for r in GG.nodes if kind_arr[r] == 0]
+        nx.draw_networkx_labels(GG, pos, labels={r: str(id_str[r]) for r in payloads}, font_size=5, ax=ax)
+        ax.set_title(title, fontsize=11)
+    nx.draw_networkx_edges(G, pos, edgelist=true_edges, edge_color="#888888", width=1.2, ax=axes[0])
+    for (status, order_only), el in groups.items():
+        if el:
+            nx.draw_networkx_edges(G, pos, edgelist=el, edge_color="#2ca02c" if status == "ok" else "#d62728",
+                                   style="dashed" if order_only else "solid", width=1.4, alpha=0.9, ax=axes[1])
+    handles = [
+        Line2D([0], [0], marker="s", color="w", markerfacecolor="#999999", markeredgecolor="black", markersize=8, label="payload (true parent)"),
+        Line2D([0], [0], marker="s", color="w", markerfacecolor="white", markeredgecolor="gray", markersize=8, label="payload linked wrongly (not a sampled parent)"),
+        Line2D([0], [0], marker="o", color="w", markerfacecolor="#999999", markeredgecolor="black", markersize=7, label="recovered_text child"),
+        Line2D([0], [0], marker="^", color="w", markerfacecolor="#999999", markeredgecolor="black", markersize=7, label="response child"),
+        Line2D([0], [0], color="#2ca02c", lw=2, label="correct token-based link"),
+        Line2D([0], [0], color="#d62728", lw=2, label="wrong token-based link"),
+        Line2D([0], [0], color="#2ca02c", lw=2, ls="--", label="correct order-only guess"),
+        Line2D([0], [0], color="#d62728", lw=2, ls="--", label="wrong order-only guess"),
+    ]
+    fig.legend(handles=handles, loc="lower center", ncol=4, fontsize=8, frameon=False)
+    fig.suptitle("E4: parent-child network, true vs reconstructed (colour = true family; labels = row IDs only)", fontsize=12)
+    fig.tight_layout(rect=(0, 0.06, 1, 0.96))
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return int(G.number_of_nodes())
+
+
+# --------------------------------------------------------------------------- main
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--n-eval", type=int, default=10**9,
+                    help="max test children per kind (default: all children of the test families)")
+    ap.add_argument("--hub-threshold", type=int, default=DEFAULT_HUB_THRESHOLD)
+    ap.add_argument("--n-families", type=int, default=12, help="families drawn in the figure")
+    ap.add_argument("--max-nodes", type=int, default=250, help="node cap for the figure")
+    ap.add_argument("--no-improved", action="store_true", help="skip the improved linker (v2)")
+    ap.add_argument("--n-train", type=int, default=6000, help="training children per kind for the improved linker")
+    ap.add_argument("--k-order", type=int, default=30, help="nearest earlier payloads added as order candidates")
+    ap.add_argument("--target-precision", type=float, default=0.9,
+                    help="precision that defines the confident edges (tau chosen on held-out training children)")
+    ap.add_argument("--cap-percentile", type=float, default=99.9,
+                    help="fan-out cap = this percentile of fan-out in training families")
+    add_common_args(ap)
+    args = ap.parse_args()
+    t0 = time.time()
+    seed_everything(args.seed)
+    data = load_data(args.sample)
+    paths = data.paths
+    paths.make_dirs()
+    rows, X, tokens = data.rows, data.X, data.tokens
+    parent = rows["parent"].to_numpy()
+    id_str = rows["id_str"].to_numpy()
+
+    split = make_split(rows, args.n_eval, args.seed)     # same test families as e2 for the same --seed
+    pool = make_pool(rows)
+    if pool.rows.size == 0:
+        sys.exit("ERROR: no payload rows found.")
+    df = tokens["df"].to_numpy()
+    idf = idf_weights(df, len(rows))
+    token_ok = token_ok_mask(df, args.hub_threshold)
+    post = build_postings(X, pool.rows)
+
+    frames = []
+    for k in CHILD_KINDS:
+        ch = split.test[k]
+        print(f"[{KIND_NAMES[k]}] fit={split.fit[k].size:,} test={ch.size:,}")
+        if ch.size == 0:
+            continue
+        iso = fit_isotonic(rows, split.fit[k], KIND_NAMES[k])
+        pred, et = predict_parents(rows, X, ch, iso, pool, post, idf, token_ok)
+        frames.append(pd.DataFrame({
+            "child_row": ch, "child_id": id_str[ch], "child_kind": KIND_NAMES[k],
+            "true_parent_row": parent[ch], "true_parent_id": id_str[parent[ch]],
+            "pred_parent_row": pred, "pred_parent_id": id_str[pred],
+            "edge_type": et.astype(int), "correct": pred == parent[ch]}))
+        release()
+    if not frames:
+        sys.exit("ERROR: no test children; use more rows.")
+    edges = pd.concat(frames, ignore_index=True)
+    edges["edge_type_name"] = edges["edge_type"].map(EDGE_TYPES)
+
+    # edge list: row IDs, kinds and edge type only
+    edges[["child_id", "child_kind", "true_parent_id", "pred_parent_id", "edge_type_name", "correct"]] \
+        .to_csv(paths.tables / "e4_edges.csv", index=False)
+    et_tab = edge_type_table(edges)
+    gm = graph_metrics(edges)
+    et_tab.to_csv(paths.tables / "e4_edge_types.csv", index=False)
+    gm.to_csv(paths.tables / "e4_graph_metrics.csv", index=False)
+    pl = precision_levels(edges)
+    pl.to_csv(paths.tables / "e4_precision_levels.csv", index=False)
+    n_nodes = plot_graph(edges, rows, args.n_families, args.max_nodes, args.seed,
+                         paths.figures / "e4_reconstructed_graph.png")
+
+    v = gm.set_index(["metric", "kind"])["value"]
+    print(f"\nReconstructed network over {len(edges):,} test children:")
+    print(f"  edge accuracy {v[('edge_accuracy', 'all')]:.3f}; "
+          f"{100 * v[('token_based_share', 'all')]:.1f}% of edges rest on a shared token "
+          f"(precision {v[('token_edge_precision', 'all')]:.3f}); order-only guesses precision "
+          f"{v[('order_only_edge_precision', 'all')]:.3f}")
+    print(f"  families recovered exactly: {100 * v[('family_exact_recovery_rate', 'all')]:.1f}% "
+          f"(multi-child families: {100 * v[('family_exact_recovery_rate_multichild', 'all')]:.1f}%)")
+    print(f"  sibling pairs linked to the same payload: {100 * v[('sibling_pair_coassignment_rate', 'all')]:.1f}%; "
+          f"both linked to the true parent: {100 * v[('sibling_pair_correct_rate', 'all')]:.1f}%")
+    print("\nPrecision / recall by level:")
+    for r in pl.itertuples(index=False):
+        print(f"  {r.edge_set:<17} {r.level:<22} precision {r.precision:.3f} (n={r.n_predicted:,})  "
+              f"recall {r.recall:.3f} (n={r.n_true:,})")
+    print(f"  figure: {n_nodes} nodes")
+
+    if not args.no_improved:
+        print("\nImproved linker (v2): fitting on training families ...")
+        edges2, info = run_improved(rows, X, tokens, split, pool, post, idf, token_ok, args.n_train, args.k_order,
+                                    args.target_precision, args.cap_percentile, args.seed)
+        edges2["edge_type_name"] = edges2["edge_type"].map(EDGE_TYPES_V2)
+        edges2[["child_id", "child_kind", "true_parent_id", "pred_parent_id", "edge_type_name", "correct",
+                "confidence", "confident"]].to_csv(paths.tables / "e4_edges_v2.csv", index=False)
+        et2 = edge_type_table(edges2, EDGE_TYPES_V2, "token_based (all token links)")
+        gm2 = graph_metrics(edges2)
+        conf = edges2[edges2["confident"]]
+        fan = edges2.groupby("pred_parent_row").size()
+        extra = [("confident_share", len(conf) / len(edges2), len(edges2),
+                  "share of children with a confident edge (confidence >= tau, tau chosen on held-out training children)"),
+                 ("confident_precision", float(conf["correct"].mean()) if len(conf) else np.nan, len(conf),
+                  "precision of confident edges"),
+                 ("max_predicted_fan_out", int(fan.max()), len(fan), "largest number of children linked to one payload"),
+                 ("fan_out_cap", info["cap"], 0, "fan-out cap used (percentile of training-family fan-out)"),
+                 ("n_children_moved_by_cap", info["n_capped_moves"], len(edges2),
+                  "children moved to a lower-ranked candidate because their first choice was full")]
+        extra += [(f"tau_{kn}", t, 0, "confidence threshold for confident edges") for kn, t in info["tau"].items()]
+        gm2 = pd.concat([gm2, pd.DataFrame([{"metric": m, "kind": "all", "value": v2, "n": n2, "definition": d}
+                                            for m, v2, n2, d in extra])], ignore_index=True)
+        pl2 = precision_levels(edges2)
+        et2.to_csv(paths.tables / "e4_edge_types_v2.csv", index=False)
+        gm2.to_csv(paths.tables / "e4_graph_metrics_v2.csv", index=False)
+        pl2.to_csv(paths.tables / "e4_precision_levels_v2.csv", index=False)
+        plot_graph(edges2, rows, args.n_families, args.max_nodes, args.seed,
+                   paths.figures / "e4_reconstructed_graph_v2.png")
+        v2 = gm2.set_index(["metric", "kind"])["value"]
+        print(f"Improved network over {len(edges2):,} test children (baseline in brackets):")
+        print(f"  edge accuracy {v2[('edge_accuracy', 'all')]:.3f} [{v[('edge_accuracy', 'all')]:.3f}]; "
+              f"order-only edges {100 * (edges2['edge_type'] == 2).mean():.1f}% of edges")
+        print(f"  confident edges: {100 * v2[('confident_share', 'all')]:.1f}% of children at precision "
+              f"{v2[('confident_precision', 'all')]:.3f} (target {args.target_precision})")
+        print(f"  families recovered exactly {100 * v2[('family_exact_recovery_rate', 'all')]:.1f}% "
+              f"[{100 * v[('family_exact_recovery_rate', 'all')]:.1f}%]; sibling pairs together "
+              f"{100 * v2[('sibling_pair_coassignment_rate', 'all')]:.1f}% "
+              f"[{100 * v[('sibling_pair_coassignment_rate', 'all')]:.1f}%]")
+        print(f"  largest predicted fan-out {int(v2[('max_predicted_fan_out', 'all')])} "
+              f"(cap {info['cap']}); tau {info['tau']}")
+    print_resources(t0, "e4_graph")
+
+
+if __name__ == "__main__":
+    main()

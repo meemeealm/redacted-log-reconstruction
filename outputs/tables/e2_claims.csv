@@ -1,0 +1,9 @@
+kind,claim,definition,n_children,count,fraction,ci95_lo,ci95_hi
+recovered_text,1_no_shared_surviving_token,child and true parent share no indexed token (hubs included),5000,2353,0.4706,0.45679255143108066,0.48445259110100924
+recovered_text,2_order_does_not_single_out_parent,ID order (A) gives the true parent expected top-1 probability < 0.5,5000,4749,0.9498,0.9433945931680647,0.9555147568001676
+recovered_text,3_not_recovered_by_tested_methods,"none of A, B, C has expected top-1 probability >= 0.5",5000,3040,0.608,0.5943899049162987,0.6214442653739839
+recovered_text,1_but_recovered_by_tested_method,"no shared token, yet A, B or C finds the parent",5000,91,0.0182,0.014847634201950236,0.02229215055862253
+response,1_no_shared_surviving_token,child and true parent share no indexed token (hubs included),3562,1471,0.41297024143739475,0.3969028688711336,0.42922513412260577
+response,2_order_does_not_single_out_parent,ID order (A) gives the true parent expected top-1 probability < 0.5,3562,3304,0.9275687815833801,0.9185880092466674,0.9356282857228007
+response,3_not_recovered_by_tested_methods,"none of A, B, C has expected top-1 probability >= 0.5",3562,2203,0.6184727681078046,0.6024005923403367,0.6342896745520569
+response,1_but_recovered_by_tested_method,"no shared token, yet A, B or C finds the parent",3562,119,0.03340819764177429,0.02799124190838028,0.03983050317418312

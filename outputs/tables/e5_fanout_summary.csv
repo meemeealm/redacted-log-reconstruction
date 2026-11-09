@@ -1,0 +1,15 @@
+metric,value
+n_payloads,91037.0
+n_parents_with_children,26247.0
+share_payloads_without_children,0.7116886540637324
+mean_fan_out,2.3287994818455444
+median_fan_out,1.0
+p90_fan_out,4.0
+p99_fan_out,12.0
+max_fan_out,858.0
+share_of_children_under_top_1pct_parents,0.10241476343171259
+threshold_percentile_99,12.0
+threshold_z_3_in_children,21.66597997646929
+n_flagged_percentile,180.0
+n_flagged_z,50.0
+share_of_children_under_flagged_percentile,0.08612001832340815

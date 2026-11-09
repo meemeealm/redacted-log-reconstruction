@@ -1,0 +1,7 @@
+{
+  "n_rows": 189579,
+  "n_tokens": 72729,
+  "nnz": 331547,
+  "sample": null,
+  "input": "data\\swarm_traces.jsonl"
+}

@@ -1,0 +1,13 @@
+edge_set,level,precision,n_predicted,recall,n_true,definition
+all_edges,edge (child -> parent),0.3554161438728565,11955,0.3554161438728565,11955,links to the true parent / links made; recall over all test children
+all_edges,parent_node,0.8307365439093485,2824,0.4469422747189941,5249,predicted parent payloads with >= 1 truly assigned child / predicted payloads; recall over true parents
+all_edges,family_exact,0.5198300283286119,2824,0.27967231853686414,5249,predicted groups equal to the true family / predicted groups; recall over true families
+all_edges,sibling_pair,0.00250220774548302,10395220,0.7425349700256922,35030,same-group pairs that are true siblings / same-group pairs; recall over true sibling pairs
+token_based_only,edge (child -> parent),0.7594280607685433,5595,0.3554161438728565,11955,links to the true parent / links made; recall over all test children
+token_based_only,parent_node,0.8336886993603412,2814,0.4469422747189941,5249,predicted parent payloads with >= 1 truly assigned child / predicted payloads; recall over true parents
+token_based_only,family_exact,0.5220326936744847,2814,0.2798628310154315,5249,predicted groups equal to the true family / predicted groups; recall over true families
+token_based_only,sibling_pair,0.5920539198297269,11276,0.19057950328290038,35030,same-group pairs that are true siblings / same-group pairs; recall over true sibling pairs
+confident_only,edge (child -> parent),0.8921047031283251,4699,0.3506482643245504,11955,links to the true parent / links made; recall over all test children
+confident_only,parent_node,0.8919954040597472,2611,0.4437035625833492,5249,predicted parent payloads with >= 1 truly assigned child / predicted payloads; recall over true parents
+confident_only,family_exact,0.5618536959019532,2611,0.2794818060582968,5249,predicted groups equal to the true family / predicted groups; recall over true families
+confident_only,sibling_pair,0.9504182509505703,6575,0.17838995147016842,35030,same-group pairs that are true siblings / same-group pairs; recall over true sibling pairs
