@@ -27,7 +27,7 @@ python src/e5_fanout.py             # fan-out audit (needs e4_graph.py)
 python src/report_tables.py
 ```
 
-## Smoke test (a few minutes)
+## Smoke test 
 Every script takes `--sample N` (first N rows) and `--seed`. Smoke mode writes to `artifacts_smoke/`,
 `outputs_smoke/` and `report_smoke/`, never over full results.
 ```bash
@@ -105,20 +105,6 @@ Claim 3 only describes the methods tested. None shows a link is fundamentally un
 - Removal is Bernoulli per usable child token (children carry only about 1-2 tokens, so rounding a fraction would be biased).
 - `drop_all_tokens` leaves ID order only; `shuffle_child_ids` leaves tokens only.
 - Matching is on the fraction of tokens, not on how informative they are.
-
-## Output files
-`artifacts/` (smoke: `artifacts_smoke/`): `rows.parquet`, `matrix.npz`, `tokens.parquet`, `meta.json`
-
-`outputs/tables/`: `audit.csv`, `e1_summary.csv`, `e1_by_class.csv`, `e2_results.csv`, `e2_unambiguous.csv`,
-`e2_claims.csv`, `e2_masking.csv` (per run), `e2_masking_summary.csv`, `e2_masking_matched.csv`,
-`e4_edges.csv` (IDs and kinds only), `e4_edge_types.csv`, `e4_graph_metrics.csv`, `e4_precision_levels.csv`,
-`e4_edges_v2.csv`, `e4_edge_types_v2.csv`, `e4_graph_metrics_v2.csv`, `e4_precision_levels_v2.csv`,
-`e5_fanout_by_parent.csv`, `e5_fanout_summary.csv`, `e5_fanout_homogeneity.csv`, `e5_fanout_survival.csv`,
-`e5_fanout_survival_v2.csv`
-
-`outputs/figures/`: `e1_by_class.png`, `e2_recovery.png`, `e2_masking.png`, `e4_reconstructed_graph.png`, `e4_reconstructed_graph_v2.png`, `e5_fanout.png`, `e5_fanout_v2.png`
-
-`report/summary.md`
 
 ## What was removed from the earlier version, and why
 - E3 clustering: it mostly restated E1, and NMI was inflated by many singleton clusters.
